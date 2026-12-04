@@ -1759,6 +1759,18 @@ function lbWeekId() {
   var y0 = new Date(Date.UTC(t.getUTCFullYear(), 0, 1));
   return t.getUTCFullYear() + '-W' + String(Math.ceil(((t - y0) / 864e5 + 1) / 7)).padStart(2, '0');
 }
+// A player from before the move whose name is held on the shared service by an account with a different PIN keeps
+// playing on this game's own record (the old endpoint), until they link the two with both PINs. Their PIN is held in
+// memory only (never saved), so after a reload they enter it again once.
+let _legacy = null; // the name being played on the old record
+try { _legacy = localStorage.getItem('pf_legacy') || null; } catch (e) {}
+const onOld = (name) => !!_legacy && !!name && String(name).trim().replace(/\s+/g, ' ').toLowerCase() === _legacy.toLowerCase();
+function setLegacy(name) { _legacy = name; try { if (name) localStorage.setItem('pf_legacy', name); else localStorage.removeItem('pf_legacy'); } catch (e) {} }
+function oldApi(body) {
+  return fetch('/api/leaderboard', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    .then(r => r.json().catch(() => null).then(data => ({ ok: r.ok, status: r.status, data })));
+}
+const isConflict = (r) => r && r.status === 409 && r.data && r.data.legacy_conflict && (r.data.legacy_conflict.games || []).includes(GAME);
 function cFetch(path, opts) {
   opts = opts || {};
   const headers = { 'content-type': 'application/json' };
@@ -1775,13 +1787,26 @@ function cAuth(name, pin) {
 // rest of this module and its UI are unchanged.
 function lbApi(body) {
   const a = body && body.action;
-  if (a === 'start') return Promise.resolve({ ok: true, status: 200, data: { token: 'central' } });
+  if (a === 'start') return onOld(LB.name) ? oldApi({ action: 'start' }) : Promise.resolve({ ok: true, status: 200, data: { token: 'central' } });
+  if ((a === 'submit' || a === 'progress') && onOld(body.name)) {
+    if (!LB.pin) return Promise.resolve({ ok: false, status: 401, data: { message: 'Tap your name and enter your PIN again to post this score.' } });
+    return oldApi(Object.assign({}, body, { pin: LB.pin }));
+  }
+  if ((a === 'forgot' || a === 'reset') && onOld(body.name)) return oldApi(body);
   if (a === 'claim') {
     return cFetch('/api/auth/register', { body: { username: body.name, pin: body.pin, email: body.email || '' } }).then(r => {
       if (r.ok && r.data && r.data.token) { _auth = r.data.token; return r; }
       if (r.status === 409) return cFetch('/api/auth/login', { body: { username: body.name, pin: body.pin } }).then(r2 => { if (r2.ok && r2.data && r2.data.token) _auth = r2.data.token; return r2; });
       return r;
     }).then(r => {
+      if (isConflict(r)) {
+        return oldApi({ action: 'claim', name: body.name, pin: body.pin, email: body.email || '' }).then(o => {
+          if (!(o.ok && o.data)) return o;
+          setLegacy(o.data.name || body.name); LB.pin = body.pin; _auth = null; try { localStorage.removeItem('pf_token'); } catch (e) {}
+          return { ok: true, status: 200, data: { name: o.data.name, email: o.data.email || '', best: Number(o.data.best) || 0, progress: o.data.progress || {}, legacy: true } };
+        });
+      }
+      if (r.ok && r.data && r.data.token) { setLegacy(null); LB.pin = ''; }
       if (!(r.ok && r.data && r.data.token)) return { ok: false, status: r.status, data: { message: (r.data && r.data.detail) || 'Could not sign in.' } };
       const g = (r.data.games || {})[GAME] || {};
       return { ok: true, status: 200, data: { name: r.data.username, email: r.data.email || '', best: Number(g.best) || 0, progress: g.state || {} } };
@@ -1818,6 +1843,7 @@ function lbMigratePin() {
   if (!pin || !LB.name) return;
   cFetch('/api/auth/login', { body: { username: LB.name, pin } }).then(r => {
     if (r.ok && r.data && r.data.token) { _auth = r.data.token; lbSaveId(); lbPushProgress(); }
+    else if (isConflict(r)) { setLegacy(LB.name); LB.pin = pin; try { localStorage.removeItem('pf_pin'); } catch (e) {} }
     else if (r.status === 401 || r.status === 403 || r.status === 404) { try { localStorage.removeItem('pf_pin'); } catch (e) {} }
   }).catch(() => {});   // offline or the service is down: leave it and try again next visit
 }
@@ -1851,7 +1877,7 @@ function lbMergeIn(pr) {
   if (changed) { persist(); try { refreshMenu(); } catch (e) {} }
 }
 function lbPushProgress() {
-  if (!LB.name || !_auth) return Promise.resolve();
+  if (!LB.name || (!_auth && !(onOld(LB.name) && LB.pin))) return Promise.resolve();
   return lbApi({ action: 'progress', name: LB.name, pin: LB.pin, progress: lbProgressOut() })
     .then(r => { if (r.ok && r.data) lbMergeIn(r.data.progress); }).catch(() => {});
 }
@@ -1879,10 +1905,28 @@ function lbNamePanel(body) {
     '<label class="lbfield" for="emailIn">EMAIL (OPTIONAL)<input id="emailIn" type="email" inputmode="email" maxlength="254" autocomplete="email" autocapitalize="off" spellcheck="false" data-testid="email-input"></label>' +
     '<p class="lbnote" style="font-size:12px;color:var(--muted)">Save an email and you can get a code to reset your PIN if you ever forget it, so you never lose your name or your best score. It is never shown on the leaderboard.</p>' +
     '<p class="lberr" id="nameErr" role="alert"></p><button id="nameSave" class="cta" data-testid="name-save-button" style="width:100%">SAVE</button>' +
+    '<div id="linkBox" class="hidden" style="margin-top:14px"><p class="lbnote">You are signed in to your Pawn Force record. This name is also used by an Agnostic Games account with a different PIN. If that account is yours too, enter its PIN to link the two, and your scores join the shared leaderboard.</p>' +
+    '<label class="lbfield" for="linkPin">AGNOSTIC GAMES ACCOUNT PIN<input id="linkPin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" data-testid="link-pin-input"></label>' +
+    '<p class="lberr" id="linkErr" role="alert"></p><button id="linkBtn" class="ghost" data-testid="link-button" style="width:100%">Link my accounts</button></div>' +
     '<div class="row" style="margin-top:14px"><button id="forgotBtn" class="ghost" data-testid="forgot-pin-button">Forgot PIN?</button></div>';
   $('nameIn').value = LB.name; $('pinIn').value = '';
   $('emailIn').placeholder = LB.email ? 'Saved: ' + LB.email + ' (type to change)' : 'Only used if you forget your PIN';
   $('forgotBtn').addEventListener('click', () => { const n = $('nameIn').value.trim(); openPanel('reset', n); });
+  const showLink = (on) => { $('linkBox').classList.toggle('hidden', !on); $('linkPin').value = ''; $('linkErr').textContent = ''; };
+  showLink(onOld(LB.name) && !!LB.pin);
+  $('linkBtn').addEventListener('click', () => {
+    const pin = $('linkPin').value.trim(), err = $('linkErr');
+    if (!/^\d{6}$/.test(pin)) { err.textContent = 'PIN must be 6 digits.'; return; }
+    if (!LB.pin) { err.textContent = 'Enter your Pawn Force PIN above and tap Save first.'; return; }
+    err.textContent = 'Linking…'; $('linkBtn').disabled = true;
+    cFetch('/api/auth/link-legacy', { body: { username: LB.name, pin, legacy_pin: LB.pin, game: GAME } }).then(r => {
+      if (r.ok && r.data && r.data.token) {
+        _auth = r.data.token; setLegacy(null); LB.pin = ''; lbSaveId();
+        const g = (r.data.games || {})[GAME] || {}; lbSyncBest(Number(g.best) || 0); lbMergeIn(g.state); lbPushProgress();
+        showLink(false); $('nameErr').textContent = 'Linked. Sign in from now on with your Agnostic Games PIN.';
+      } else err.textContent = (r.data && r.data.detail) || 'Could not link the accounts.';
+    }).catch(() => { err.textContent = 'Cannot reach the leaderboard right now. Try again when you are online.'; }).then(() => { $('linkBtn').disabled = false; });
+  });
   const save1 = () => {
     const name = $('nameIn').value.trim().replace(/\s+/g, ' '), pin = $('pinIn').value.trim(), err = $('nameErr');
     if (!/^[A-Za-z0-9 _-]{2,16}$/.test(name)) { err.textContent = 'Use 2 to 16 letters, numbers, spaces, - or _.'; return; }
@@ -1893,7 +1937,9 @@ function lbNamePanel(body) {
     lbApi({ action: 'claim', name, pin, email }).then(r => {
       if (r.ok && r.data) {
         LB.name = r.data.name || name; LB.email = r.data.email || ''; lbSaveId(); lbSyncBest(r.data.best); lbMergeIn(r.data.progress); lbPushProgress();
-        lbWho(); $('panel').classList.add('hidden');
+        lbWho();
+        if (r.data.legacy) { err.textContent = ''; showLink(true); if (LB.pending) { $('addBtn').classList.add('hidden'); lbSubmit(); } return; }
+        $('panel').classList.add('hidden');
         if (LB.pending) { $('addBtn').classList.add('hidden'); lbSubmit(); }
       } else err.textContent = (r.data && r.data.message) || 'Could not save that name.';
     }).catch(() => { err.textContent = 'Cannot reach the leaderboard right now. Try again when you are online.'; }).then(() => { $('nameSave').disabled = false; });
