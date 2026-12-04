@@ -2,12 +2,20 @@
 // Kept free of Netlify imports so it can be tested with in-memory stores.
 //
 // Stores
-//   players: key = lowercase name key, value = { name, salt, hash, best, rankKey, lastAt, created }
+//   players: key = lowercase name key, value = { name, salt, hash, algo, fails, lockUntil, best, rankKey, lastAt, created, email }
+//            (no algo = old salted SHA-256, upgraded to scrypt at the next right PIN)
 //   scores:  key = "r/<inverted score>~<time>~<name key>", value = { name, score, dist, orbs, at }
 // Each player only ever writes their own two records, so there is no cross-player write race.
 
+import { randomBytes, randomInt, scrypt as scryptCb } from 'node:crypto';
+
 const NAME_RE = /^[A-Za-z0-9 _-]{2,16}$/;
 const PIN_RE = /^\d{6}$/;
+// Wrong-PIN lockout, the same as the central accounts service: 5 wrong PINs lock the name for 15 minutes.
+const MAX_FAILS = 5;
+const LOCK_MS = 15 * 60 * 1000;
+const LOCKED_MSG = 'Too many tries. Wait 15 minutes and try again.';
+const WRONG_LOGIN = 'Wrong name or PIN.';
 const SCORE_BASE = 10_000_000;
 const MAX_SCORE = 5_000_000;
 const MIN_GAP_MS = 4000;
@@ -166,16 +174,48 @@ async function progress(d, body) {
   if (!name) return fail(400, 'Enter the name you play under.');
   if (typeof body.pin !== 'string' || !PIN_RE.test(body.pin)) return fail(400, 'PIN must be 6 digits.');
   const nk = nameKey(name);
-  const p = await d.players.get(nk, { type: 'json' });
-  if (!p) return fail(403, 'Unknown name. Set your name first.');
-  if (!(await checkPin(p, body.pin, nk))) return fail(403, 'Wrong PIN for that name.');
+  const found = await d.players.get(nk, { type: 'json' });
+  if (!found) return fail(403, WRONG_LOGIN);
+  const v = await verifyPin(d, nk, found, body.pin, WRONG_LOGIN);
+  if (v.res) return v.res;
+  const p = v.p;
   const merged = mergeProgress(await readProgress(d, nk), body.progress);
   await d.players.setJSON(progKey(nk), merged);
   return json({ ok: true, progress: merged });
 }
 
-async function checkPin(p, pin, nk) {
+// PIN hashes. New and upgraded records use scrypt with the same settings as the central accounts service
+// (random 16-byte hex salt, 32-byte key, Node defaults) and carry algo: 'scrypt'. Records with no algo are the
+// original salted SHA-256 of "salt:pin:namekey"; they are upgraded to scrypt the first time the right PIN is given.
+const scryptHex = (pin, salt) => new Promise((res, rej) => scryptCb(pin, salt, 32, (e, k) => (e ? rej(e) : res(k.toString('hex')))));
+
+async function hashPin(pin) {
+  const salt = randomBytes(16).toString('hex');
+  return { salt, hash: await scryptHex(pin, salt), algo: 'scrypt' };
+}
+
+async function pinMatches(p, pin, nk) {
+  if (p.algo === 'scrypt') return safeEqual(p.hash, await scryptHex(pin, p.salt));
   return safeEqual(p.hash, await sha256(`${p.salt}:${pin}:${nk}`));
+}
+
+// Checks a PIN against a player record, with the lockout. The lock is checked before the PIN, so even the right
+// PIN is refused while it lasts. Returns { p } with the (saved) record when the PIN is right, or { res } with the
+// error response. A right PIN clears the fail count and upgrades an old SHA-256 hash to scrypt.
+async function verifyPin(d, nk, p, pin, wrongMsg) {
+  const now = d.now();
+  if ((p.lockUntil || 0) > now) return { res: fail(429, LOCKED_MSG) };
+  if (!(await pinMatches(p, pin, nk))) {
+    let fails = (p.fails || 0) + 1, lockUntil = p.lockUntil || 0;
+    if (fails >= MAX_FAILS) { fails = 0; lockUntil = now + LOCK_MS; }
+    await d.players.setJSON(nk, { ...p, fails, lockUntil });
+    return { res: fail(403, wrongMsg) };
+  }
+  let next = p;
+  if (p.fails || p.lockUntil) next = { ...next, fails: 0, lockUntil: 0 };
+  if (p.algo !== 'scrypt') next = { ...next, ...(await hashPin(pin)) };
+  if (next !== p) await d.players.setJSON(nk, next);
+  return { p: next };
 }
 
 async function claim(d, body) {
@@ -188,13 +228,14 @@ async function claim(d, body) {
 
   let p = await d.players.get(nk, { type: 'json' });
   if (!p) {
-    const salt = crypto.randomUUID();
-    const rec = { name, salt, hash: await sha256(`${salt}:${body.pin}:${nk}`), best: null, rankKey: null, lastAt: 0, created: d.now(), email: email || null };
+    const rec = { name, ...(await hashPin(body.pin)), fails: 0, lockUntil: 0, best: null, rankKey: null, lastAt: 0, created: d.now(), email: email || null };
     const res = await d.players.setJSON(nk, rec, { onlyIfNew: true });
     if (res && res.modified === false) p = await d.players.get(nk, { type: 'json' });
     else return json({ ok: true, name, created: true, best: null, email: maskEmail(rec.email), progress: null });
   }
-  if (!(await checkPin(p, body.pin, nk))) return fail(403, 'That name is taken. Enter its PIN to use it, or tap Forgot PIN.');
+  const v = await verifyPin(d, nk, p, body.pin, 'That name is taken. Enter its PIN to use it, or tap Forgot PIN.');
+  if (v.res) return v.res;
+  p = v.p;
   // the right PIN can add or change the recovery email (leaving the box empty keeps the one already saved)
   if (email && email !== p.email) { p = { ...p, email }; await d.players.setJSON(nk, p); }
   return json({ ok: true, name: p.name, created: false, best: p.best ? p.best.score : null, email: maskEmail(p.email), progress: await readProgress(d, nk) });
@@ -215,7 +256,7 @@ async function forgot(d, body) {
   const sentToday = r.day === day ? r.sentToday || 0 : 0;
   if (now - (r.sentAt || 0) < CODE_GAP_MS) return fail(429, 'A code was just sent. Wait a minute before asking for another.');
   if (sentToday >= CODE_DAY_MAX) return fail(429, 'Too many codes today. Try again tomorrow.');
-  const code = String(Math.floor(100000 + Math.random() * 900000));
+  const code = String(randomInt(100000, 1000000));
   const reset = { hash: await hmac(d.secret, `reset:${nk}:${code}`), exp: now + CODE_TTL_MS, tries: 0, sentAt: now, day, sentToday: sentToday + 1 };
   await d.players.setJSON(nk, { ...p, reset });
   try {
@@ -246,8 +287,7 @@ async function resetPin(d, body) {
     await d.players.setJSON(nk, { ...p, reset: { ...r, tries: r.tries + 1 } });
     return fail(403, r.tries + 1 >= CODE_TRIES ? 'Too many wrong codes. Ask for a new one.' : 'That code is not right. Check the email and try again.');
   }
-  const salt = crypto.randomUUID();
-  await d.players.setJSON(nk, { ...p, salt, hash: await sha256(`${salt}:${body.pin}:${nk}`), reset: { sentAt: r.sentAt, day: r.day, sentToday: r.sentToday } });
+  await d.players.setJSON(nk, { ...p, ...(await hashPin(body.pin)), fails: 0, lockUntil: 0, reset: { sentAt: r.sentAt, day: r.day, sentToday: r.sentToday } });
   return json({ ok: true, name: p.name, best: p.best ? p.best.score : null, email: maskEmail(p.email), progress: await readProgress(d, nk) });
 }
 
@@ -259,9 +299,11 @@ async function submit(d, body) {
   const name = cleanName(body.name);
   if (!name || typeof body.pin !== 'string' || !PIN_RE.test(body.pin)) return fail(400, 'Set your name and PIN first.');
   const nk = nameKey(name);
-  const p = await d.players.get(nk, { type: 'json' });
-  if (!p) return fail(403, 'Unknown name. Set your name first.');
-  if (!(await checkPin(p, body.pin, nk))) return fail(403, 'Wrong PIN for that name.');
+  const found = await d.players.get(nk, { type: 'json' });
+  if (!found) return fail(403, WRONG_LOGIN);
+  const v = await verifyPin(d, nk, found, body.pin, WRONG_LOGIN);
+  if (v.res) return v.res;
+  const p = v.p;
 
   const now = d.now();
   if (now - (p.lastAt || 0) < MIN_GAP_MS) return fail(429, 'Slow down a moment, then try again.');
