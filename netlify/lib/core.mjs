@@ -347,6 +347,44 @@ async function submit(d, body) {
   return json({ ok: true, improved, best: best ? best.score : score, rank });
 }
 
+// ---- Moving players to the central accounts service (server to server only) ----
+// The central accounts service calls these two actions with the shared MIGRATE_SECRET in the x-migrate-key header.
+// Without MIGRATE_SECRET set on this site they do not exist. They read a player record (the PIN check goes through
+// the same lockout as everything else) and, once a central account holds the player, mark the record with
+// migratedAt. Nothing is ever deleted and the score rows are never touched, so the old path keeps working.
+function migrateAllowed(req, d) {
+  return !!d.migrateSecret && safeEqual(req.headers.get('x-migrate-key') || '', d.migrateSecret);
+}
+
+async function legacyVerify(d, body) {
+  const name = cleanName(body.name);
+  if (!name || typeof body.pin !== 'string' || !PIN_RE.test(body.pin)) return fail(400, 'Bad request.');
+  const nk = nameKey(name);
+  const found = await d.players.get(nk, { type: 'json' });
+  if (!found) return json({ exists: false });
+  const v = await verifyPin(d, nk, found, body.pin, WRONG_LOGIN);
+  if (v.res) return json({ exists: true, ok: false, locked: v.res.status === 429, migratedAt: found.migratedAt || null });
+  const p = v.p;
+  return json({
+    exists: true, ok: true, name: p.name, email: p.email || null,
+    best: p.best ? { score: p.best.score, at: p.best.at } : null, created: p.created || null,
+    progress: await readProgress(d, nk), migratedAt: p.migratedAt || null, migratedTo: p.migratedTo || null,
+  });
+}
+
+async function legacyMark(d, body) {
+  const name = cleanName(body.name);
+  if (!name || typeof body.to !== 'string' || body.to.length > 40) return fail(400, 'Bad request.');
+  const nk = nameKey(name);
+  const p = await d.players.get(nk, { type: 'json' });
+  if (!p) return fail(404, 'No such player.');
+  if (p.migratedAt) return json({ ok: true, migratedAt: p.migratedAt, migratedTo: p.migratedTo });
+  const how = ['created', 'linked', 'linked-two-pin'].includes(body.how) ? body.how : 'linked';
+  const next = { ...p, migratedAt: d.now(), migratedTo: body.to, migratedHow: how };
+  await d.players.setJSON(nk, next);
+  return json({ ok: true, migratedAt: next.migratedAt, migratedTo: next.migratedTo });
+}
+
 export async function handle(req, d) {
   try {
     if (req.method === 'GET') {
@@ -366,6 +404,8 @@ export async function handle(req, d) {
       case 'start': return json({ token: await makeToken(d) });
       case 'claim': return await claim(d, body);
       case 'forgot': return await forgot(d, body);
+      case 'legacy-verify': return migrateAllowed(req, d) ? await legacyVerify(d, body) : fail(400, 'Unknown action.');
+      case 'legacy-mark': return migrateAllowed(req, d) ? await legacyMark(d, body) : fail(400, 'Unknown action.');
       case 'reset': return await resetPin(d, body);
       case 'submit': return await submit(d, body);
       case 'progress': return await progress(d, body);

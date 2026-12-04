@@ -18,7 +18,9 @@ export default async (req: Request, context: Context) => {
     });
     if (!r.ok) throw new Error(`Resend ${r.status}: ${await r.text()}`);
   } : undefined;
-  return handle(req, { players, scores, secret, now: () => Date.now(), sendEmail });
+  // MIGRATE_SECRET (the same value on the central accounts site) switches on the server-to-server migration actions.
+  const migrateSecret = Netlify.env.get("MIGRATE_SECRET") || undefined;
+  return handle(req, { players, scores, secret, now: () => Date.now(), sendEmail, migrateSecret });
 };
 
 export const config: Config = {
