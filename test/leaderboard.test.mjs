@@ -43,30 +43,30 @@ await t('start issues a token', async () => {
 });
 
 await t('claim rejects bad names and pins', async () => {
-  assert.equal((await post({ action: 'claim', name: 'x', pin: '1234' })).status, 400);
-  assert.equal((await post({ action: 'claim', name: 'Bad<script>', pin: '1234' })).status, 400);
+  assert.equal((await post({ action: 'claim', name: 'x', pin: '123400' })).status, 400);
+  assert.equal((await post({ action: 'claim', name: 'Bad<script>', pin: '123400' })).status, 400);
   assert.equal((await post({ action: 'claim', name: 'Paul', pin: '12' })).status, 400);
   assert.equal((await post({ action: 'claim', name: 'Paul', pin: 'abcd' })).status, 400);
 });
 
 await t('claim creates a name, then protects it with the PIN', async () => {
-  const a = await post({ action: 'claim', name: 'Paul', pin: '1234' });
+  const a = await post({ action: 'claim', name: 'Paul', pin: '123400' });
   assert.equal(a.status, 200); assert.equal(a.data.created, true);
-  const b = await post({ action: 'claim', name: 'paul', pin: '1234' });
+  const b = await post({ action: 'claim', name: 'paul', pin: '123400' });
   assert.equal(b.status, 200); assert.equal(b.data.created, false); assert.equal(b.data.name, 'Paul');
-  const c = await post({ action: 'claim', name: 'PAUL', pin: '9999' });
+  const c = await post({ action: 'claim', name: 'PAUL', pin: '999900' });
   assert.equal(c.status, 403);
 });
 
 await t('PIN is never stored in plain text', async () => {
   const raw = d.players._m.get('paul');
-  assert.ok(!raw.includes('1234'));
+  assert.ok(!raw.includes('123400'));
 });
 
 await t('honest run is accepted and ranked first', async () => {
   const { data: { token } } = await post({ action: 'start' });
   clock += 75_000; // wall clock passes at least as long as the run
-  const r = await post({ action: 'submit', name: 'Paul', pin: '1234', token, ...honest });
+  const r = await post({ action: 'submit', name: 'Paul', pin: '123400', token, ...honest });
   assert.equal(r.status, 200, JSON.stringify(r.data));
   assert.equal(r.data.improved, true); assert.equal(r.data.rank, 1); assert.equal(r.data.best, honest.score);
 });
@@ -74,7 +74,7 @@ await t('honest run is accepted and ranked first', async () => {
 await t('claiming run time longer than the real wall clock is rejected', async () => {
   const { data: { token } } = await post({ action: 'start' });
   clock += 10_000; // only 10s have passed
-  const r = await post({ action: 'submit', name: 'Paul', pin: '1234', token, ...honest });
+  const r = await post({ action: 'submit', name: 'Paul', pin: '123400', token, ...honest });
   assert.equal(r.status, 400);
 });
 
@@ -83,7 +83,7 @@ await t('impossible distance, orbs and bonus are rejected', async () => {
     const { data: { token } } = await post({ action: 'start' });
     clock += 70_000;
     const body = { ...honest, ...over };
-    return post({ action: 'submit', name: 'Paul', pin: '1234', token, ...body });
+    return post({ action: 'submit', name: 'Paul', pin: '123400', token, ...body });
   };
   assert.equal((await mk({ dist: 4000, score: 9000 })).status, 400, 'too far for the time');
   assert.equal((await mk({ dist: 100, score: 600 })).status, 400, 'too slow for the time');
@@ -100,7 +100,7 @@ await t('forged and missing tokens are rejected', async () => {
   const { data: { token } } = await post({ action: 'start' });
   const [a, b] = token.split('.');
   clock += 70_000;
-  const base = { action: 'submit', name: 'Paul', pin: '1234', ...honest, score: honest.score + 10 };
+  const base = { action: 'submit', name: 'Paul', pin: '123400', ...honest, score: honest.score + 10 };
   assert.equal((await post({ ...base, token: `${a}.${b}.${'0'.repeat(64)}` })).status, 400);
   assert.equal((await post({ ...base, token: undefined })).status, 400);
   assert.equal((await post({ ...base, token: `${Number(a) - 100000}.${b}.${token.split('.')[2]}` })).status, 400);
@@ -109,31 +109,31 @@ await t('forged and missing tokens are rejected', async () => {
 await t('wrong PIN cannot submit for someone else', async () => {
   const { data: { token } } = await post({ action: 'start' });
   clock += 70_000;
-  const r = await post({ action: 'submit', name: 'Paul', pin: '0000', token, ...honest });
+  const r = await post({ action: 'submit', name: 'Paul', pin: '000000', token, ...honest });
   assert.equal(r.status, 403);
 });
 
 await t('submissions are rate limited per player', async () => {
   const { data: { token } } = await post({ action: 'start' });
   clock += 70_000;
-  const ok = await post({ action: 'submit', name: 'Paul', pin: '1234', token, ...honest, score: honest.score - 50 });
+  const ok = await post({ action: 'submit', name: 'Paul', pin: '123400', token, ...honest, score: honest.score - 50 });
   assert.equal(ok.status, 200);
   assert.equal(ok.data.improved, false);
   clock += 500;
-  const again = await post({ action: 'submit', name: 'Paul', pin: '1234', token, ...honest });
+  const again = await post({ action: 'submit', name: 'Paul', pin: '123400', token, ...honest });
   assert.equal(again.status, 429);
 });
 
 await t('a second player ranks by score, and improving replaces the old entry', async () => {
-  await post({ action: 'claim', name: 'Sarah', pin: '5555' });
+  await post({ action: 'claim', name: 'Sarah', pin: '555500' });
   const run = async (name, pin, score, time = 60) => {
     const { data: { token } } = await post({ action: 'start' });
     clock += (time + 15) * 1000;
     return post({ action: 'submit', name, pin, token, dist: D60, orbs: 20, time, score });
   };
-  const low = await run('Sarah', '5555', honest.score - 100);
+  const low = await run('Sarah', '555500', honest.score - 100);
   assert.equal(low.data.rank, 2);
-  const high = await run('Sarah', '5555', honest.score + 150);
+  const high = await run('Sarah', '555500', honest.score + 150);
   assert.equal(high.data.improved, true);
   assert.equal(high.data.rank, 1);
   const board = (await get()).data.entries;
@@ -157,23 +157,23 @@ await t('bad requests are handled', async () => {
 });
 
 await t('a short and a long honest run both verify', async () => {
-  await post({ action: 'claim', name: 'Tester', pin: '7777' });
+  await post({ action: 'claim', name: 'Tester', pin: '777700' });
   for (const time of [8, 30, 120, 240]) {
     const dist = Math.round(22 * time);
     const score = dist * 2 + 5;
     const { data: { token } } = await post({ action: 'start' });
     clock += (time + 6) * 1000 + 5000;
-    const r = await post({ action: 'submit', name: 'Tester', pin: '7777', token, dist, orbs: 0, time, score });
+    const r = await post({ action: 'submit', name: 'Tester', pin: '777700', token, dist, orbs: 0, time, score });
     assert.equal(r.status, 200, `${time}s: ${JSON.stringify(r.data)}`);
   }
 });
 
 await t('email is optional, validated, masked and never public', async () => {
-  assert.equal((await post({ action: 'claim', name: 'Mailer', pin: '1111', email: 'nope' })).status, 400);
-  const r = await post({ action: 'claim', name: 'Mailer', pin: '1111', email: 'Mailer.Test@Example.com' });
+  assert.equal((await post({ action: 'claim', name: 'Mailer', pin: '111100', email: 'nope' })).status, 400);
+  const r = await post({ action: 'claim', name: 'Mailer', pin: '111100', email: 'Mailer.Test@Example.com' });
   assert.equal(r.status, 200); assert.match(r.data.email, /^m\*+@example\.com$/);
   assert.ok(!JSON.stringify((await get()).data).includes('example.com'));
-  assert.equal((await post({ action: 'claim', name: 'Nomail', pin: '2222' })).data.email, null);
+  assert.equal((await post({ action: 'claim', name: 'Nomail', pin: '222200' })).data.email, null);
 });
 
 await t('forgot PIN emails a code, reset sets a new PIN, old PIN stops working', async () => {
@@ -181,12 +181,12 @@ await t('forgot PIN emails a code, reset sets a new PIN, old PIN stops working',
   const f = await post({ action: 'forgot', name: 'mailer' });
   assert.equal(f.status, 200); assert.equal(sent.length, 1); assert.equal(sent[0].to, 'mailer.test@example.com');
   const code = sent[0].text.match(/is (\d{6})\./)[1];
-  assert.equal((await post({ action: 'reset', name: 'Mailer', code: '000000', pin: '3333' })).status, 403);
-  const ok = await post({ action: 'reset', name: 'Mailer', code, pin: '3333' });
+  assert.equal((await post({ action: 'reset', name: 'Mailer', code: '000000', pin: '333300' })).status, 403);
+  const ok = await post({ action: 'reset', name: 'Mailer', code, pin: '333300' });
   assert.equal(ok.status, 200);
-  assert.equal((await post({ action: 'claim', name: 'Mailer', pin: '1111' })).status, 403);
-  assert.equal((await post({ action: 'claim', name: 'Mailer', pin: '3333' })).status, 200);
-  assert.equal((await post({ action: 'reset', name: 'Mailer', code, pin: '4444' })).status, 400, 'code cannot be reused');
+  assert.equal((await post({ action: 'claim', name: 'Mailer', pin: '111100' })).status, 403);
+  assert.equal((await post({ action: 'claim', name: 'Mailer', pin: '333300' })).status, 200);
+  assert.equal((await post({ action: 'reset', name: 'Mailer', code, pin: '444400' })).status, 400, 'code cannot be reused');
 });
 
 await t('forgot gives the same answer for unknown names and names without email, and is rate limited', async () => {
@@ -199,39 +199,39 @@ await t('forgot gives the same answer for unknown names and names without email,
 });
 
 await t('trophies and stats sync: union of trophies, higher counters, wrong PIN refused, junk trimmed', async () => {
-  await post({ action: 'claim', name: 'Trophy', pin: '5555' });
+  await post({ action: 'claim', name: 'Trophy', pin: '555500' });
   const phone = { ach: { first_run: 1000, promo1: 2000 }, bestElo: 900, bestDist: 500, runs: 4, totalOrbs: 80, skin: 'jade', trail: 'none' };
-  assert.equal((await post({ action: 'progress', name: 'Trophy', pin: '0000', progress: phone })).status, 403);
-  assert.equal((await post({ action: 'progress', name: 'Nobody', pin: '5555', progress: phone })).status, 403);
-  const a = await post({ action: 'progress', name: 'trophy', pin: '5555', progress: phone });
+  assert.equal((await post({ action: 'progress', name: 'Trophy', pin: '000000', progress: phone })).status, 403);
+  assert.equal((await post({ action: 'progress', name: 'Nobody', pin: '555500', progress: phone })).status, 403);
+  const a = await post({ action: 'progress', name: 'trophy', pin: '555500', progress: phone });
   assert.equal(a.status, 200); assert.deepEqual(Object.keys(a.data.progress.ach).sort(), ['first_run', 'promo1']);
   // a second device with different trophies and lower counters
   const laptop = { ach: { first_run: 500, gm: 3000, 'BAD ID': 5 }, bestElo: 2650, bestDist: 300, runs: 2, totalOrbs: 999999999999, skin: 'ivory', trail: 'ember' };
-  const b = await post({ action: 'progress', name: 'Trophy', pin: '5555', progress: laptop });
+  const b = await post({ action: 'progress', name: 'Trophy', pin: '555500', progress: laptop });
   const g = b.data.progress;
   assert.deepEqual(Object.keys(g.ach).sort(), ['first_run', 'gm', 'promo1']);
   assert.equal(g.ach.first_run, 500, 'earliest date wins');
   assert.deepEqual([g.bestElo, g.bestDist, g.runs], [2650, 500, 4]);
   assert.equal(g.totalOrbs, 1_000_000_000, 'absurd numbers are capped');
   // signing in on a brand new device brings it all down
-  const c = await post({ action: 'claim', name: 'Trophy', pin: '5555' });
+  const c = await post({ action: 'claim', name: 'Trophy', pin: '555500' });
   assert.deepEqual(Object.keys(c.data.progress.ach).sort(), ['first_run', 'gm', 'promo1']);
   assert.equal(c.data.progress.bestElo, 2650);
   // a name that has never synced has nothing to bring down, and garbage is trimmed to nothing
-  assert.equal((await post({ action: 'claim', name: 'Fresh One', pin: '6666' })).data.progress, null);
-  const z = await post({ action: 'progress', name: 'Fresh One', pin: '6666', progress: 'rubbish' });
+  assert.equal((await post({ action: 'claim', name: 'Fresh One', pin: '666600' })).data.progress, null);
+  const z = await post({ action: 'progress', name: 'Fresh One', pin: '666600', progress: 'rubbish' });
   assert.deepEqual(z.data.progress.ach, {}); assert.equal(z.data.progress.runs, 0);
 });
 
 await t('syncing trophies never disturbs the score or the leaderboard', async () => {
   const before = JSON.stringify((await get('?limit=50')).data);
-  await post({ action: 'progress', name: 'Trophy', pin: '5555', progress: { ach: { d1000: 1 } } });
+  await post({ action: 'progress', name: 'Trophy', pin: '555500', progress: { ach: { d1000: 1 } } });
   assert.equal(JSON.stringify((await get('?limit=50')).data), before);
 });
 
 await t('the look chosen most recently follows you, and a plain default never wipes a real choice', async () => {
-  await post({ action: 'claim', name: 'Stylist', pin: '7777' });
-  const send = (progress) => post({ action: 'progress', name: 'Stylist', pin: '7777', progress });
+  await post({ action: 'claim', name: 'Stylist', pin: '777700' });
+  const send = (progress) => post({ action: 'progress', name: 'Stylist', pin: '777700', progress });
   let r = await send({ ach: { first_run: 1, queen: 1 }, skin: 'aurum', trail: 'none', lookAt: 2000 });
   assert.equal(r.data.progress.skin, 'aurum');
   r = await send({ ach: {}, skin: 'ebony', trail: 'ember', lookAt: 1000 });   // an older choice from another device
@@ -240,7 +240,7 @@ await t('the look chosen most recently follows you, and a plain default never wi
   assert.deepEqual([r.data.progress.skin, r.data.progress.trail], ['ebony', 'ember']);
   r = await send({ ach: {}, skin: 'ivory', trail: 'none', lookAt: 0 });       // a fresh device that never chose anything
   assert.deepEqual([r.data.progress.skin, r.data.progress.trail], ['ebony', 'ember']);
-  assert.equal((await post({ action: 'claim', name: 'Stylist', pin: '7777' })).data.progress.lookAt, 3000);
+  assert.equal((await post({ action: 'claim', name: 'Stylist', pin: '777700' })).data.progress.lookAt, 3000);
 });
 
 console.log(`\n${passed} tests passed`);
